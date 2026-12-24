@@ -80,6 +80,9 @@ object ReAttest {
      * profiles.
      */
     fun run(config: ConfigStore.Config) {
+        // dev331: disabled so config pushes never rewrite keystore certificates.
+        SystemLogger.info("ReAttest: disabled in this build; skipping re-rooting pass")
+        return
         // uid -> the profile whose keybox should sign that app's keys (one profile per package),
         // resolved and logged centrally by Scope so raw uid:N tokens and auto-include are covered
         // too.
