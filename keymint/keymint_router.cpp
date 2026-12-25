@@ -1088,7 +1088,7 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
     // No attest key. Patch mode re-roots the real hardware leaf under the keybox; a StrongBox that cannot
     // attest (g_strongbox_ok=false), or no real HAL, generates instead.
     if (t.patch_mode && real_ && (level_ != SecurityLevel::STRONGBOX || g_strongbox_ok)) {
-      return PatchAttest(t.ta.get(), keyParams, std::opt, out);
+      return PatchAttest(t.ta.get(), keyParams, std::nullopt, out);
     }
     return Simulate(t.ta.get(), keyParams, attestationKey, out);
   }
@@ -1467,7 +1467,7 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       ForwardGuard g;
       // No attest key goes to the real HAL: the hardware attests with its own batch key anyway, and a
       // caller attest key (one of ours) is applied to the real leaf afterwards, in our TA.
-      auto st = real_->generateKey(keyParams, std::opt, &real);
+      auto st = real_->generateKey(keyParams, std::nullopt, &real);
       if (!st.isOk()) {
         LOGW("PatchAttest: real generateKey failed (%s) after %llums; generating instead",
              StatusDesc(st).c_str(), real_el.Ms());
