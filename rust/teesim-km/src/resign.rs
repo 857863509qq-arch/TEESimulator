@@ -207,7 +207,7 @@ impl Ta {
         };
         let sig_alg = AlgorithmIdentifierOwned {
             oid: if is_ec { EC_SHA256_SIG_OID } else { RSA_SHA256_SIG_OID },
-            parameters: if is_ec { None } else { Some(Any::()) },
+            parameters: if is_ec { None } else { Some(Any::null()) },
         };
 
         // Rewrite the profile-controlled fields (root of trust, patch levels, device IDs) so the
