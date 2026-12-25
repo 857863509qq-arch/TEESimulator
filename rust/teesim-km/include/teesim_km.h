@@ -131,6 +131,17 @@ int32_t teesim_km_generate_key(Ta *ta, const KmParam *params, size_t n_params,
 int32_t teesim_km_patch_attestation(Ta *ta, const uint8_t *leaf, size_t leaf_len,
                                     TsCreationResult **out);
 
+// Patch mode with a caller-supplied attestation key: re-sign a real hardware attestation leaf
+// (DER) with the caller's own attestation key (the ATTESTATION_KEY passed to generateKey). On
+// success *out holds the single-certificate chain [patched leaf] (empty key blob / characteristics),
+// which keystore2 completes with the attest key's own chain; the leaf's issuer is ak_issuer and the
+// Authority Key Identifier the real leaf carried is dropped.
+int32_t teesim_km_patch_attestation_with_key(Ta *ta, const uint8_t *leaf, size_t leaf_len,
+                                             const uint8_t *ak_blob, size_t ak_blob_len,
+                                             const KmParam *ak_params, size_t ak_n_params,
+                                             const uint8_t *ak_issuer, size_t ak_issuer_len,
+                                             TsCreationResult **out);
+
 int32_t teesim_km_import_key(Ta *ta, const KmParam *params, size_t n_params,
                              int32_t key_format,
                              const uint8_t *key_data, size_t key_data_len,

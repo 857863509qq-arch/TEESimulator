@@ -13,7 +13,7 @@
 use crate::{Ta, OpError};
 use kmr_wire::cbor::value::{Integer, Value};
 use kmr_wire::keymint::{
-    AttestationKey, HardwareAuthToken, HardwareAuthenticatorType, KeyCharacteristics,
+    AttestationKey, ErrorCode, HardwareAuthToken, HardwareAuthenticatorType, KeyCharacteristics,
     KeyCreationResult, KeyFormat, KeyParam, KeyPurpose,
 };
 use kmr_wire::secureclock::{TimeStampToken, Timestamp};
@@ -433,6 +433,53 @@ pub unsafe extern "C" fn teesim_km_patch_attestation(
         let ta = &*ta;
         let leaf = if leaf.is_null() { &[][..] } else { slice::from_raw_parts(leaf, leaf_len) };
         let certs = ta.patch_attestation(leaf)?;
+        Ok(TsCreationResult { key_blob: Vec::new(), certs, chars: Vec::new() })
+    }) {
+        Ok(r) => {
+            *out = Box::into_raw(Box::new(r));
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+/// Re-sign a real hardware attestation `leaf` (DER) with the caller's own attestation key (the
+/// `ATTESTATION_KEY` of generateKey, one of ours); see `Ta::patch_attestation_with_attest_key`. On
+/// success *out holds the single-certificate chain `[patched leaf]` with an empty key blob and
+/// characteristics.
+///
+/// # Safety
+/// See module docs; `leaf`/`leaf_len` and the attest key buffers must describe valid data.
+#[no_mangle]
+pub unsafe extern "C" fn teesim_km_patch_attestation_with_key(
+    ta: *mut Ta,
+    leaf: *const u8,
+    leaf_len: usize,
+    ak_blob: *const u8,
+    ak_blob_len: usize,
+    ak_params: *const KmParam,
+    ak_n_params: usize,
+    ak_issuer: *const u8,
+    ak_issuer_len: usize,
+    out: *mut *mut TsCreationResult,
+) -> i32 {
+    match call(|| {
+        let _lk = crate::lock_ta();
+        let ta = &*ta;
+        let leaf = if leaf.is_null() { &[][..] } else { slice::from_raw_parts(leaf, leaf_len) };
+        let ak = build_attestation_key(
+            ak_blob,
+            ak_blob_len,
+            ak_params,
+            ak_n_params,
+            ak_issuer,
+            ak_issuer_len,
+        )?
+        .ok_or(OpError {
+            code: ErrorCode::InvalidArgument as i32,
+            msg: "patch with attest key: no attest key blob".to_string(),
+        })?;
+        let certs = ta.patch_attestation_with_attest_key(leaf, &ak)?;
         Ok(TsCreationResult { key_blob: Vec::new(), certs, chars: Vec::new() })
     }) {
         Ok(r) => {

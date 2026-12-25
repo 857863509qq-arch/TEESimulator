@@ -1,0 +1,26 @@
+diff --git a/ta/src/keys.rs b/ta/src/keys.rs
+--- a/ta/src/keys.rs
++++ b/ta/src/keys.rs
+@@ -323,6 +323,22 @@
+         Ok((key_material, chars))
+     }
+ 
++    /// Return the signing key of a caller-supplied attestation key.
++    ///
++    /// Patch mode re-signs a real hardware attestation leaf with the `ATTESTATION_KEY` the caller
++    /// passed to `generateKey`. The reference TA only ever does that while minting a brand-new key
++    /// (`finish_keyblob_creation`); this exposes the same three checks — decrypt the blob, require the
++    /// ATTEST_KEY purpose at this TA's security level, require a non-empty issuer subject name — so the
++    /// re-sign path accepts exactly the attest keys the generation path accepts.
++    pub fn attest_key_material(&self, ak: &AttestationKey) -> Result<KeyMaterial, Error> {
++        let (attest_keyblob, _) = self.keyblob_parse_decrypt(&ak.key_blob, &ak.attest_key_params)?;
++        attest_keyblob.suitable_for(KeyPurpose::AttestKey, self.hw_info.security_level)?;
++        if ak.issuer_subject_name.is_empty() {
++            return Err(km_err!(InvalidArgument, "empty subject name"));
++        }
++        Ok(attest_keyblob.key_material)
++    }
++
+     pub(crate) fn import_key(
+         &mut self,
+         params: &[KeyParam],

@@ -15,15 +15,19 @@
 // patch levels — that x509-cert cannot reach because they live under high-number context tags).
 // Signing reuses the same BoringSSL backend and keybox key that generation uses.
 
-use crate::{Ta, OpError};
+use crate::{OpError, Ta};
 use kmr_common::crypto::{rsa, AccumulatingOperation, Ec, KeyMaterial, Rsa, Sha256};
 use kmr_crypto_boring::{ec::BoringEc, rsa::BoringRsa, sha256::BoringSha256};
-use kmr_wire::keymint::Digest;
+use kmr_wire::keymint::{AttestationKey, Digest, EcCurve};
 use kmr_wire::types::AttestationIdInfo;
-use x509_cert::der::asn1::{BitString, ObjectIdentifier, OctetString};
+use x509_cert::der::asn1::{Any, BitString, ObjectIdentifier, OctetString};
 use x509_cert::der::{Decode, Encode};
+use x509_cert::name::RdnSequence;
 use x509_cert::spki::AlgorithmIdentifierOwned;
 use x509_cert::Certificate;
+
+/// Authority Key Identifier (RFC 5280 §4.2.1.1): names the key that really signed a certificate.
+const AKI_EXT_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.35");
 
 /// Local (non-TA) failure code, matching `ops::ERR_UNKNOWN`.
 const ERR: i32 = -1000;
@@ -110,57 +114,25 @@ impl Ta {
     /// Re-sign a real hardware attestation `leaf` (DER) under the keybox with the profile's root of
     /// trust. Returns the new chain `[patched leaf, keybox chain…]`.
     pub fn patch_attestation(&self, leaf: &[u8]) -> Result<Vec<Vec<u8>>, OpError> {
-        log::debug!("patch_attestation: input leaf {}", describe_cert(leaf));
-        let cert = Certificate::from_der(leaf).map_err(wrap("parse real leaf"))?;
-        let mut tbs = cert.tbs_certificate;
-
         // Sign with the keybox key matching the attested key's algorithm; batch() falls back to the
         // keybox's other key when that algorithm is absent (an EC-only RKP keybox signs every leaf
         // with its EC key) and reports which key it returned, so `is_ec` here is the signing key's
         // algorithm — what the signature fields must describe, not the attested key's.
-        let want_ec = tbs.subject_public_key_info.algorithm.oid == ID_EC_PUBLIC_KEY;
+        let cert = Certificate::from_der(leaf).map_err(wrap("parse real leaf"))?;
+        let want_ec =
+            cert.tbs_certificate.subject_public_key_info.algorithm.oid == ID_EC_PUBLIC_KEY;
         let (batch_key, batch_chain, is_ec) = self.sign_info.batch(want_ec);
         let batch_leaf = batch_chain.first().ok_or_else(|| err("keybox chain is empty"))?;
         let batch_leaf =
             Certificate::from_der(&batch_leaf.encoded_certificate).map_err(wrap("parse keybox leaf"))?;
 
-        let sig_alg = AlgorithmIdentifierOwned {
-            oid: if is_ec { EC_SHA256_SIG_OID } else { RSA_SHA256_SIG_OID },
-            // Match kmr-ta's generation path, which encodes no AlgorithmIdentifier parameters.
-            parameters: None,
-        };
-
-        // Rewrite the profile-controlled fields (root of trust, patch levels, device IDs) so the
-        // patched record reports the profile's identity rather than the device's real, often stale one.
-        let exts = tbs.extensions.as_mut().ok_or_else(|| err("leaf has no extensions"))?;
-        let ext = exts
-            .iter_mut()
-            .find(|e| e.extn_id == ATTESTATION_EXT_OID)
-            .ok_or_else(|| err("leaf has no KeyMint attestation extension"))?;
-        let overrides = PatchOverrides {
-            root_of_trust: &self.patch_rot,
-            os_version: self.os_version,
-            os_patchlevel: self.os_patchlevel,
-            vendor_patchlevel: self.vendor_patchlevel,
-            boot_patchlevel: self.boot_patchlevel,
-            attestation_ids: self.attestation_ids.as_ref(),
-        };
-        let patched = patch_key_description(ext.extn_value.as_bytes(), &overrides)?;
-        ext.extn_value = OctetString::new(patched).map_err(wrap("rewrap key description"))?;
-
         // Re-root the leaf at the keybox and re-sign the modified tbsCertificate.
-        tbs.signature = sig_alg.clone();
-        tbs.issuer = batch_leaf.tbs_certificate.subject.clone();
-        let tbs_der = tbs.to_der().map_err(wrap("encode tbsCertificate"))?;
-        let sig = self.sign_tbs(is_ec, batch_key, &tbs_der)?;
-
-        let patched_leaf = Certificate {
-            tbs_certificate: tbs,
-            signature_algorithm: sig_alg,
-            signature: BitString::from_bytes(&sig).map_err(wrap("wrap signature"))?,
-        }
-        .to_der()
-        .map_err(wrap("encode leaf"))?;
+        let patched_leaf = self.patch_leaf_with_signer(
+            leaf,
+            batch_key,
+            batch_leaf.tbs_certificate.subject.clone(),
+            false,
+        )?;
 
         let mut chain = Vec::with_capacity(1 + batch_chain.len());
         chain.push(patched_leaf);
@@ -178,7 +150,108 @@ impl Ta {
         Ok(chain)
     }
 
-    /// Sign `tbs` with the keybox batch key using the same modes as kmr-ta's own cert signing
+    /// Re-sign a real hardware attestation `leaf` (DER) with the caller's own attestation key (the
+    /// `ATTESTATION_KEY` passed to generateKey, one of ours) and return the one-certificate chain
+    /// `[patched leaf]`.
+    ///
+    /// The app holds that attest key's certificate chain and verifies this leaf under its public key,
+    /// so the leaf is re-issued with the attest key's `issuerSubjectName` as issuer and a fresh
+    /// signature by its key material. The Authority Key Identifier the real hardware leaf carried is
+    /// dropped: it names the device's own batch key, which did not sign this leaf, and KeyMint leaves
+    /// carry none. The profile-controlled fields are rewritten exactly as in patch mode, and keystore2
+    /// appends the attest key's own chain, so only the leaf is returned.
+    pub fn patch_attestation_with_attest_key(
+        &self,
+        leaf: &[u8],
+        ak: &AttestationKey,
+    ) -> Result<Vec<Vec<u8>>, OpError> {
+        // The same checks the TA's generation path applies to a caller attest key: decryptable here,
+        // made for ATTEST_KEY at this TA's security level, with an issuer subject name to copy.
+        let signing_key = self.inner.attest_key_material(ak).map_err(|e| match e.kind() {
+            kmr_common::ErrorKind::Hal(code, _) => {
+                OpError { code: *code as i32, msg: format!("patch: attest key rejected: {e:?}") }
+            }
+            _ => OpError { code: ERR, msg: format!("patch: attest key rejected: {e:?}") },
+        })?;
+        let issuer = RdnSequence::from_der(&ak.issuer_subject_name)
+            .map_err(wrap("parse attest key issuer subject"))?;
+        let patched_leaf = self.patch_leaf_with_signer(leaf, signing_key, issuer, true)?;
+        log::debug!(
+            "patch_attestation_with_attest_key: 1 cert, leaf {} signed by the caller's attest key",
+            describe_cert(&patched_leaf)
+        );
+        Ok(vec![patched_leaf])
+    }
+
+    /// Rebuild `leaf`: rewrite the profile-controlled fields, set `issuer`, drop the Authority Key
+    /// Identifier when `strip_aki`, and sign the rewritten tbsCertificate with `signing_key`.
+    fn patch_leaf_with_signer(
+        &self,
+        leaf: &[u8],
+        signing_key: KeyMaterial,
+        issuer: RdnSequence,
+        strip_aki: bool,
+    ) -> Result<Vec<u8>, OpError> {
+        log::debug!("patch: input leaf {}", describe_cert(leaf));
+        let cert = Certificate::from_der(leaf).map_err(wrap("parse real leaf"))?;
+        let mut tbs = cert.tbs_certificate;
+
+        // The signature fields describe the signing key, not the attested key. Mirror kmr-ta's own
+        // certificate signing (cert.rs): ECDSA over SHA-256 with no AlgorithmIdentifier parameters
+        // (RFC 5758 §3.2) for every NIST curve, RSASSA-PKCS1-v1_5 over SHA-256 with an explicit
+        // NULL (RFC 4055 §5) for RSA.
+        let is_ec = match &signing_key {
+            KeyMaterial::Rsa(_) => false,
+            KeyMaterial::Ec(curve, _, _) if *curve != EcCurve::Curve25519 => true,
+            _ => return Err(err("signing key type cannot sign an X.509 certificate")),
+        };
+        let sig_alg = AlgorithmIdentifierOwned {
+            oid: if is_ec { EC_SHA256_SIG_OID } else { RSA_SHA256_SIG_OID },
+            parameters: if is_ec { None } else { Some(Any::()) },
+        };
+
+        // Rewrite the profile-controlled fields (root of trust, patch levels, device IDs) so the
+        // patched record reports the profile's identity rather than the device's real, often stale one.
+        let exts = tbs.extensions.as_mut().ok_or_else(|| err("leaf has no extensions"))?;
+        if strip_aki {
+            let before = exts.len();
+            exts.retain(|e| e.extn_id != AKI_EXT_OID);
+            if exts.len() != before {
+                log::debug!("patch: dropped the leaf's Authority Key Identifier extension");
+            }
+        }
+        let ext = exts
+            .iter_mut()
+            .find(|e| e.extn_id == ATTESTATION_EXT_OID)
+            .ok_or_else(|| err("leaf has no KeyMint attestation extension"))?;
+        let overrides = PatchOverrides {
+            root_of_trust: &self.patch_rot,
+            os_version: self.os_version,
+            os_patchlevel: self.os_patchlevel,
+            vendor_patchlevel: self.vendor_patchlevel,
+            boot_patchlevel: self.boot_patchlevel,
+            attestation_ids: self.attestation_ids.as_ref(),
+        };
+        let patched = patch_key_description(ext.extn_value.as_bytes(), &overrides)?;
+        ext.extn_value = OctetString::new(patched).map_err(wrap("rewrap key description"))?;
+
+        // Re-issue the leaf under `issuer` and sign the modified tbsCertificate with `signing_key`.
+        tbs.signature = sig_alg.clone();
+        tbs.issuer = issuer;
+        let tbs_der = tbs.to_der().map_err(wrap("encode tbsCertificate"))?;
+        let sig = self.sign_tbs(is_ec, signing_key, &tbs_der)?;
+
+        let patched_leaf = Certificate {
+            tbs_certificate: tbs,
+            signature_algorithm: sig_alg,
+            signature: BitString::from_bytes(&sig).map_err(wrap("wrap signature"))?,
+        }
+        .to_der()
+        .map_err(wrap("encode leaf"))?;
+        Ok(patched_leaf)
+    }
+
+    /// Sign `tbs` with the given signing key using the same modes as kmr-ta's own cert signing
     /// (ECDSA/SHA-256 or RSASSA-PKCS1-v1_5/SHA-256).
     fn sign_tbs(&self, is_ec: bool, key: KeyMaterial, tbs: &[u8]) -> Result<Vec<u8>, OpError> {
         let run = |mut op: Box<dyn AccumulatingOperation>| -> Result<Vec<u8>, OpError> {
@@ -194,7 +267,7 @@ impl Ta {
                     .begin_sign(k, rsa::SignMode::Pkcs1_1_5Padding(Digest::Sha256))
                     .map_err(wrap("rsa begin_sign"))?,
             ),
-            _ => Err(err("keybox key type does not match the attested key's algorithm")),
+            _ => Err(err("signing key type does not match the certificate's signature algorithm")),
         }
     }
 }

@@ -219,3 +219,131 @@ fn generated_early_boot_key_keeps_its_usage_restriction() {
     assert_eq!(err.code, -73);
     ta.generate_key(params, None).unwrap_or_else(fail);
 }
+
+// --- Patch mode with a caller-supplied attestation key -----------------------------------------
+
+use x509_cert::der::asn1::{ObjectIdentifier, OctetString};
+use x509_cert::der::{Decode, Encode};
+use x509_cert::ext::Extension;
+
+fn with_aki(cert_der: &[u8]) -> Vec<u8> {
+    let mut cert = x509_cert::Certificate::from_der(cert_der).unwrap();
+    assert!(cert.tbs_certificate.extensions.is_some());
+    cert.tbs_certificate.extensions.as_mut().unwrap().push(Extension {
+        extn_id: ObjectIdentifier::new_unwrap("2.5.29.35"),
+        critical: false,
+        extn_value: OctetString::new(vec![0x30, 0x00]).unwrap(),
+    });
+    cert.to_der().unwrap()
+}
+
+fn name_of(cert_der: &[u8], issuer: bool) -> Vec<u8> {
+    let cert = x509_cert::Certificate::from_der(cert_der).unwrap();
+    if issuer {
+        cert.tbs_certificate.issuer.to_der().unwrap()
+    } else {
+        cert.tbs_certificate.subject.to_der().unwrap()
+    }
+}
+
+// Generate an attest key on this TA and describe it the way keystore2 describes a caller attest
+// key: the unmarked blob, no hidden parameters, and the issuer subject taken from its certificate.
+fn new_attest_key(ta: &mut Ta, mut params: Vec<KeyParam>) -> (AttestationKey, Vec<u8>) {
+    params.push(KeyParam::AttestationChallenge(b"attest key challenge".to_vec()));
+    params.push(KeyParam::AttestationApplicationId(b"test app".to_vec()));
+    let result = ta.generate_key(params, None).unwrap_or_else(fail);
+    let cert = result.certificate_chain[0].encoded_certificate.clone();
+    let ak = AttestationKey {
+        key_blob: crate::strip_marker(&result.key_blob).to_vec(),
+        attest_key_params: Vec::new(),
+        issuer_subject_name: name_of(&cert, false),
+    };
+    (ak, cert)
+}
+
+// Generate an attested SIGN key and give its leaf a stale Authority Key Identifier, as a real
+// hardware leaf carries one.
+fn attested_leaf(ta: &mut Ta) -> Vec<u8> {
+    let mut params = ec_params(KeyPurpose::Sign);
+    params.push(KeyParam::AttestationChallenge(b"test challenge".to_vec()));
+    params.push(KeyParam::AttestationApplicationId(b"test app".to_vec()));
+    let result = ta.generate_key(params, None).unwrap_or_else(fail);
+    with_aki(&result.certificate_chain[0].encoded_certificate)
+}
+
+fn rsa_params(purpose: KeyPurpose) -> Vec<KeyParam> {
+    vec![
+        KeyParam::Algorithm(Algorithm::Rsa),
+        KeyParam::KeySize(KeySizeInBits(2048)),
+        KeyParam::RsaPublicExponent(RsaExponent(65537)),
+        KeyParam::Purpose(purpose),
+        KeyParam::Digest(Digest::Sha256),
+        KeyParam::NoAuthRequired,
+        KeyParam::CertificateNotBefore(DateTime { ms_since_epoch: 0 }),
+        KeyParam::CertificateNotAfter(DateTime { ms_since_epoch: 2_461_449_600_000 }),
+    ]
+}
+
+#[test]
+fn patch_with_attest_key_resigns_the_leaf_as_a_one_cert_chain() {
+    let mut ta = new_ta(1);
+    let (ak, ak_cert) = new_attest_key(&mut ta, ec_params(KeyPurpose::AttestKey));
+    let leaf = attested_leaf(&mut ta);
+    let chain = ta.patch_attestation_with_attest_key(&leaf, &ak).unwrap_or_else(fail);
+    assert_eq!(chain.len(), 1);
+    let patched = X509::from_der(&chain[0]).unwrap();
+    let ak_key = X509::from_der(&ak_cert).unwrap().public_key().unwrap();
+    assert!(patched.verify(&ak_key).unwrap());
+    assert_eq!(name_of(&chain[0], true), name_of(&ak_cert, false));
+    // The attested public key is the real key's; only the issuer and signature changed.
+    let before = x509_cert::Certificate::from_der(&leaf).unwrap();
+    let after = x509_cert::Certificate::from_der(&chain[0]).unwrap();
+    assert_eq!(
+        before.tbs_certificate.subject_public_key_info.to_der().unwrap(),
+        after.tbs_certificate.subject_public_key_info.to_der().unwrap()
+    );
+    // The stale Authority Key Identifier is gone; the KeyMint attestation extension survives.
+    let exts = after.tbs_certificate.extensions.unwrap();
+    let aki = ObjectIdentifier::new_unwrap("2.5.29.35");
+    let attest = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.1.17");
+    assert!(exts.iter().all(|e| e.extn_id != aki));
+    assert!(exts.iter().any(|e| e.extn_id == attest));
+}
+
+#[test]
+fn patch_with_attest_key_accepts_an_rsa_attest_key() {
+    let mut ta = new_ta(1);
+    let (ak, ak_cert) = new_attest_key(&mut ta, rsa_params(KeyPurpose::AttestKey));
+    let leaf = attested_leaf(&mut ta);
+    let chain = ta.patch_attestation_with_attest_key(&leaf, &ak).unwrap_or_else(fail);
+    assert_eq!(chain.len(), 1);
+    let patched = X509::from_der(&chain[0]).unwrap();
+    let ak_key = X509::from_der(&ak_cert).unwrap().public_key().unwrap();
+    assert!(patched.verify(&ak_key).unwrap());
+    assert_eq!(name_of(&chain[0], true), name_of(&ak_cert, false));
+}
+
+#[test]
+fn patch_with_attest_key_rejects_a_non_attest_key_and_an_empty_issuer() {
+    let mut ta = new_ta(1);
+    let leaf = attested_leaf(&mut ta);
+
+    // A SIGN-purpose blob is not an attest key.
+    let mut params = ec_params(KeyPurpose::Sign);
+    params.push(KeyParam::AttestationChallenge(b"test challenge".to_vec()));
+    params.push(KeyParam::AttestationApplicationId(b"test app".to_vec()));
+    let sign_key = ta.generate_key(params, None).unwrap_or_else(fail);
+    let bad = AttestationKey {
+        key_blob: crate::strip_marker(&sign_key.key_blob).to_vec(),
+        attest_key_params: Vec::new(),
+        issuer_subject_name: name_of(&sign_key.certificate_chain[0].encoded_certificate, false),
+    };
+    let err = ta.patch_attestation_with_attest_key(&leaf, &bad).unwrap_err();
+    assert_eq!(err.code, ErrorCode::IncompatiblePurpose as i32);
+
+    // An attest key with no issuer subject name is rejected before anything is signed.
+    let (mut ak, _) = new_attest_key(&mut ta, ec_params(KeyPurpose::AttestKey));
+    ak.issuer_subject_name.clear();
+    let err = ta.patch_attestation_with_attest_key(&leaf, &ak).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument as i32);
+}
