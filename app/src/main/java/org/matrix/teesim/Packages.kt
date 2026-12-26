@@ -12,6 +12,7 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
+import android.os.FileObserver
 import android.os.IUserManager
 import android.os.Process
 import android.os.ServiceManager
@@ -19,6 +20,9 @@ import android.util.LruCache
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Package-name to uid resolution, across every Android user on the device. The public
@@ -604,4 +608,55 @@ object Packages {
             SystemLogger.warning("Packages.packagesForUid: getPackagesForUid($uid) failed", e)
             emptyArray()
         }
+
+    // --- install watcher ---------------------------------------------------------------------
+
+    // Held here so the observer can never be GC'd: an unreachable FileObserver stops delivering.
+    private var pkgObserver: FileObserver? = null
+
+    // The debounce timer runs on its own single daemon thread. FileObserver delivers onEvent on the
+    // process-wide FileObserver thread shared with ConfigStore's watcher, and resolveAndPush can
+    // block on the control push — neither is a place to sleep on package events.
+    private val pkgDebounceExec =
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "teesim-pkg-watch").apply { isDaemon = true }
+        }
+
+    @Volatile private var pendingRescan: ScheduledFuture<*>? = null
+
+    /**
+     * Watch /data/system for rewrites of packages.list — system_server writes it on every install,
+     * uninstall or app update — and call [onChange] once, 800 ms after the last write. The observer
+     * is directory-level because the file may be replaced by rename; every path other than
+     * "packages.list" is dropped at once.
+     */
+    fun watchInstalled(onChange: () -> Unit) {
+        pkgObserver =
+            object : FileObserver(
+                File("/data/system"),
+                FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO or FileObserver.CREATE,
+            ) {
+                override fun onEvent(event: Int, path: String?) {
+                    if (path != "packages.list") return
+                    pendingRescan?.cancel(false)
+                    pendingRescan =
+                        pkgDebounceExec.schedule(
+                            {
+                                try {
+                                    SystemLogger.info(
+                                        "Packages: packages.list changed; rescanning scope"
+                                    )
+                                    onChange()
+                                } catch (t: Throwable) {
+                                    SystemLogger.error("Packages: rescan failed", t)
+                                }
+                            },
+                            800L,
+                            TimeUnit.MILLISECONDS,
+                        )
+                }
+            }
+        pkgObserver?.startWatching()
+        SystemLogger.info("Packages: watching /data/system/packages.list for app installs")
+    }
 }

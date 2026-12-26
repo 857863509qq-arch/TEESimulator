@@ -228,12 +228,12 @@ object App {
             Scope.baselineKnownPackages()
             resolveAndPush()
             ConfigStore.watch { resolveAndPush() }
-            // The third and last re-resolve trigger: the WebUI's pull-to-refresh on the Profiles
-            // screen. Discovery of newly installed apps is LAZY by design — there is no package
-            // observer, because a broadcast receiver registered from this process is silently
-            // dropped by AMS (no ProcessRecord for a bare app_process; it throws on API 32/33 and
-            // no-ops from 34 on). So the set of installed apps is only ever re-read here, on a
-            // config change, and at daemon start.
+            Packages.watchInstalled { resolveAndPush() }
+            // Re-resolve triggers: a config.json change (ConfigStore.watch above), an install
+            // (Packages.watchInstalled on /data/system/packages.list), and the WebUI's
+            // pull-to-refresh (POST /rescan). A broadcast receiver is not viable here: AMS
+            // drops broadcasts for a bare app_process with no ProcessRecord (throws on API
+            // 32/33, no-ops from 34 on), so package events come from the file watcher instead.
             KeyAdmin.onRescan = { resolveAndPush() }
             // The WebUI deletes/restores an RKP-only property through the daemon (POST /rkp/*), so
             // the live resetprop, the rkp.json delete-intent and the re-push that hands the new
